@@ -1,0 +1,71 @@
+# Publishes blog posts on a schedule.
+#
+# Every hour, this looks at open pull requests into main. Any pull request whose
+# description has a line like
+#
+#   /schedule 2026-12-14
+#   /schedule 2026-12-14 09:30
+#
+# is merged once that date and time (Arizona time) has passed. A date with no time
+# means 7:00 AM Arizona time. Draft pull requests are skipped. After a merge, it asks
+# GitHub Pages to rebuild the site so the post goes live.
+#
+# It runs on GitHub's servers, so your computer can be off.
+
+name: Publish scheduled posts
+
+on:
+  schedule:
+    - cron: "5 * * * *"   # every hour, at 5 minutes past
+  workflow_dispatch:       # lets you run it by hand from the Actions tab
+
+permissions:
+  contents: write
+  pull-requests: write
+  pages: write
+
+concurrency:
+  group: publish-scheduled-posts
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge pull requests whose publish time has arrived
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          now=$(date -u +%s)
+          merged=0
+
+          gh pr list --repo "$REPO" --state open --base main --limit 100 \
+            --json number,body,isDraft \
+            --jq '.[] | select(.isDraft | not)
+                  | ((.body // "") | capture("(?m)^\\s*/schedule[ \\t]+(?<d>[0-9]{4}-[0-9]{2}-[0-9]{2})([ \\t]+(?<t>[0-9]{1,2}:[0-9]{2}))?")) as $s
+                  | "\(.number)\t\($s.d)\t\($s.t // "07:00")"' > due.tsv || true
+
+          while IFS=$'\t' read -r number day time; do
+            [ -n "$number" ] || continue
+            if ! due=$(TZ=America/Phoenix date -d "$day $time" +%s 2>/dev/null); then
+              echo "PR #$number: could not read the date '$day $time', skipping."
+              continue
+            fi
+            if [ "$now" -lt "$due" ]; then
+              echo "PR #$number: scheduled for $day $time Arizona time, not yet."
+              continue
+            fi
+            echo "PR #$number: publish time $day $time has passed, merging."
+            if gh pr merge "$number" --repo "$REPO" --merge; then
+              merged=1
+            else
+              gh pr comment "$number" --repo "$REPO" --body "This post was scheduled for $day $time Arizona time, but it couldn't be merged automatically. Open this pull request to see what's blocking it." || true
+            fi
+          done < due.tsv
+
+          if [ "$merged" = "1" ]; then
+            echo "Asking GitHub Pages to rebuild the site."
+            gh api -X POST "repos/$REPO/pages/builds" || echo "Pages rebuild request failed; GitHub may still rebuild on its own."
+          fi
